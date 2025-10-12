@@ -1,3 +1,4 @@
+# deepguardian/deepguardian/src/detectors/mesonet.py
 from __future__ import annotations
 from typing import Tuple
 import os
@@ -7,9 +8,14 @@ from tensorflow import keras
 from tensorflow.keras import layers
 
 class DeepfakeModel:
-    def __init__(self, model_path: str, input_size: Tuple[int,int]=(256,256)):
+    def __init__(self, model_path: str, input_size: Tuple[int,int]=(256,256), output_mode: str = "fake"):
+        """
+        output_mode: "fake" si la salida del modelo ya es prob_fake,
+                     "real" si la salida del modelo es prob_real (se invierte a prob_fake).
+        """
         self.model_path = model_path
         self.input_size = input_size
+        self.output_mode = output_mode
         self.model = self._load_model(model_path, input_size)
 
     def _load_model(self, path: str, input_size: Tuple[int,int]):
@@ -21,7 +27,6 @@ class DeepfakeModel:
 
         prefer_inception = "inception" in os.path.basename(path).lower()
         # Probaremos variantes en orden
-        archs = []
         if prefer_inception:
             archs = ["mesoInception_bn", "mesoInception_nobn", "meso4_bn", "meso4_nobn"]
         else:
@@ -109,9 +114,17 @@ class DeepfakeModel:
         return keras.Model(inp, out, name=f"MesoInception_{'bn' if use_bn else 'nobn'}")
 
     def predict_batch(self, batch: np.ndarray) -> np.ndarray:
-        preds = self.model.predict(batch, verbose=0)
+        # Inferencia en modo evaluación (evita efectos de BN/Dropout)
+        preds = self.model(batch, training=False).numpy()
+
         if preds.ndim == 2 and preds.shape[1] == 1:
-            return preds[:,0]
-        if preds.ndim == 2 and preds.shape[1] == 2:
-            return preds[:,1]
-        return preds.reshape(-1)
+            p = preds[:, 0]
+        elif preds.ndim == 2 and preds.shape[1] == 2:
+            p = preds[:, 1]
+        else:
+            p = preds.reshape(-1)
+
+        # Normalizar a prob_fake hacia afuera si es necesario
+        if self.output_mode == "real":
+            p = 1.0 - p
+        return p

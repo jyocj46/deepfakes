@@ -7,11 +7,21 @@ import plotly.graph_objects as go
 import plotly.express as px
 from datetime import datetime
 
-st.set_page_config(
-    page_title="DeepGuardian", 
-    layout="wide",
-    page_icon=""
-)
+st.set_page_config(page_title="DeepGuardian", layout="wide", page_icon="")
+
+# --- Ensamble ---
+def predict_ensemble(x_batch):
+    """
+    Promedia la salida de todos los detectores cargados en st.session_state.detectors
+    x_batch: np.array shape (N, H, W, 3)
+    """
+    if "detectors" not in st.session_state or not st.session_state.detectors:
+        raise RuntimeError("No hay detectores cargados en st.session_state.detectors")
+    
+    ps = []
+    for det in st.session_state.detectors:
+        ps.append(det.predict_batch(x_batch))
+    return float(np.mean(np.stack(ps, axis=0)))
 
 # --- Rutas/paths ---
 CUR_DIR = os.path.dirname(__file__)
@@ -28,7 +38,7 @@ from utils.frames import sample_video_frames
 
 # --- Configuración inicial ---
 def initialize_session_state():
-    if "analysis_history" not in st.session_state:
+    if "analysis_history" not in st.session_state:  
         st.session_state.analysis_history = []
     if "model_loaded" not in st.session_state:
         st.session_state.model_loaded = False
@@ -43,69 +53,60 @@ def list_h5_models():
         return []
     return [f for f in os.listdir(MODELS_DIR) if f.lower().endswith(".h5")]
 
-# --- Sidebar para configuración ---
+# --- Sidebar (modelos y parámetros) ---
 with st.sidebar:
     st.header("⚙️ Configuración")
-    
-    # Selector de modelo
-    available_models = list_h5_models()
+
+    available_models = [f for f in os.listdir(MODELS_DIR) if f.lower().endswith(".h5")]
     if not available_models:
         st.error("No se encontraron modelos .h5 en la carpeta 'models'")
         st.stop()
-    
-    model_choice = st.selectbox(
-        "Seleccionar modelo", 
-        available_models, 
-        help="Elige el modelo de detección de deepfakes"
+
+    model_choices = st.multiselect(
+        "Seleccionar modelo(s) (ensamble)",
+        available_models,
+        default=[available_models[0]],
+        help="Elige 1 o varios; se promedia la probabilidad."
     )
-    model_path = os.path.join(MODELS_DIR, model_choice)
-    
-    # Configuración avanzada
+
     with st.expander("Configuración avanzada"):
-        input_size = st.slider(
-            "Tamaño de entrada (px)", 
-            min_value=64, 
-            max_value=512, 
-            value=256, 
-            step=32,
-            help="Tamaño al que se redimensionarán las imágenes para el análisis"
-        )
-        
-        modo = st.selectbox(
-            "Modo de detección", 
-            ["auto", "face", "general"], 
-            index=0,
-            help="auto: detección automática, face: solo rostros, general: imagen completa"
-        )
-        
-        conf_th = st.slider(
-            "Umbral de confianza de rostro", 
-            0.5, 0.99, 0.85, 0.01,
-            help="Confianza mínima para detectar rostros en modo auto/face"
-        )
+        input_size = st.slider("Tamaño de entrada (px)", 64, 512, 256, 32)
+        modo = st.selectbox("Modo de detección", ["auto", "face", "general"], index=0)
+        conf_th = st.slider("Umbral de confianza de rostro", 0.5, 0.99, 0.85, 0.01)
 
-# --- Cargar modelo ---
-def load_model(model_path, input_size):
-    try:
-        with st.spinner("Cargando modelo..."):
-            detector = DeepfakeModel(model_path, input_size=(input_size, input_size))
-            st.session_state.model_loaded = True
-            return detector
-    except Exception as e:
-        st.error(f"❌ Error al cargar el modelo: {e}")
-        return None
+# --- Cargar modelos seleccionados (lista) ---
+        def load_model(model_path, input_size):
+            try:
+                with st.spinner(f"Cargando {os.path.basename(model_path)}..."):
+                    return DeepfakeModel(model_path, input_size=(input_size, input_size))
+            except Exception as e:
+                st.error(f"❌ Error al cargar {os.path.basename(model_path)}: {e}")
+                return None
 
-if "detector" not in st.session_state or st.session_state.get("loaded_model_path") != model_path:
-    st.session_state.detector = load_model(model_path, input_size)
-    if st.session_state.detector:
-        st.session_state.loaded_model_path = model_path
-        st.sidebar.success(f"✅ Modelo cargado: {model_choice}")
+        if ("detectors" not in st.session_state
+            or st.session_state.get("loaded_models") != model_choices
+            or st.session_state.get("loaded_input_size") != input_size):
+            st.session_state.detectors = []
+            for mc in model_choices:
+                mp = os.path.join(MODELS_DIR, mc)
+                det = load_model(mp, input_size)
+                if det:
+                    st.session_state.detectors.append(det)
+            st.session_state.loaded_models = model_choices
+            st.session_state.loaded_input_size = input_size
 
-# --- Header principal ---
-st.markdown("""
-# DeepGuardian
-### Detector de DeepFakes Avanzado
-""")
+        st.session_state.model_loaded = bool(st.session_state.get("detectors"))
+        if st.session_state.model_loaded:
+            st.sidebar.success(f"✅ Modelos cargados: {len(st.session_state.detectors)}")
+        else:
+            st.sidebar.error("No se pudo cargar ningún modelo.")
+
+
+    # --- Header principal ---
+    st.markdown("""
+    # DeepGuardian
+    ### Detector de DeepFakes Avanzado
+    """)
 
 # --- Pestañas para diferentes funcionalidades ---
 tab1, tab2, tab3 = st.tabs(["📷 Análisis de Archivos", "📊 Resultados", "ℹ️ Información"])
@@ -150,7 +151,7 @@ with tab1:
         )
 
     with col2:
-        st.subheader("👁️ Previsualización")
+        st.subheader(" Previsualización")
         if uploaded_file:
             # Mostrar previsualización
             if mode == "Imagen":
@@ -187,7 +188,7 @@ with tab1:
                 time.sleep(0.3)
                 
                 # Predicción
-                prob = float(st.session_state.detector.predict_batch(np.expand_dims(x, 0))[0])
+                prob = predict_ensemble(np.expand_dims(x, 0))
                 real_prob = (1 - prob) * 100
                 fake_prob = prob * 100
                 
@@ -246,7 +247,7 @@ with tab1:
 
                     # En vez de calcular total exacto, hacemos conteo incremental
                     for frame_idx, frame in sample_video_frames(tmpv.name, fps=fps, target_size=(input_size, input_size)):
-                        p = float(st.session_state.detector.predict_batch(np.expand_dims(frame, 0))[0])
+                        p = predict_ensemble(np.expand_dims(frame, 0))
                         probs.append(p)
                         frames_processed += 1
 
